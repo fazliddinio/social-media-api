@@ -1,7 +1,5 @@
 # Social Media API
 
-[![CI](https://github.com/fazliddinio/social-media-api/actions/workflows/ci.yml/badge.svg)](https://github.com/fazliddinio/social-media-api/actions/workflows/ci.yml)
-
 The backend of a small social network: accounts, posts, follows, blocks, comments, likes, feeds and
 notifications. Built with Django REST Framework, Postgres, Redis and Celery.
 
@@ -111,9 +109,6 @@ This uses SQLite, which skips the concurrency tests. To run everything, point it
 ```bash
 DATABASE_URL=postgres://user:password@localhost:5432/postgres uv run pytest --cov
 ```
-
-CI runs the suite on Postgres with Python 3.12, 3.13 and 3.14. It also checks that the API schema and
-migrations are up to date, then starts the Docker stack and posts through it.
 
 ## Known limits
 
