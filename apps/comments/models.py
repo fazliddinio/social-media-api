@@ -1,69 +1,63 @@
-"""
-Comment model — supports threaded/nested replies with depth limiting.
-
-WHY adjacency list (parent_comment FK to self):
-- Simple to implement and query.
-- Works well with limited depth (max depth=2 in our case).
-- Alternative (MPTT/nested sets) is overkill for 2-level nesting.
-
-WHY max depth=2:
-- Keeps the UI clean (top-level → reply → reply-to-reply).
-- Deeper nesting becomes unreadable on mobile.
-- Twitter/Instagram use similar shallow nesting.
-"""
-
 from django.conf import settings
-from django.contrib.contenttypes.fields import GenericRelation
 from django.db import models
+from django.db.models import Count, Exists, OuterRef, Q, Value
 
-from common.mixins import UUIDMixin, TimestampMixin, SoftDeleteMixin
+from apps.posts.models import Post
+from apps.relationships.models import Block
+from common.models import CreatedAtModel, SoftDeleteModel, UUIDModel
 
 
-class Comment(UUIDMixin, TimestampMixin, SoftDeleteMixin, models.Model):
-    """
-    Comment on a post, with support for nested replies (max depth=2).
-    """
+class CommentQuerySet(models.QuerySet):
+    def visible_to(self, viewer):
+        """You see a comment if you can see its post and have no block with whoever wrote it."""
+        comments = self.filter(
+            deleted_at__isnull=True,
+            author__is_active=True,
+            post__in=Post.objects.visible_to(viewer),
+        )
+        if viewer.is_anonymous:
+            return comments
+        return comments.filter(~Exists(Block.objects.between(viewer, OuterRef("author"))))
 
-    MAX_DEPTH = 2
+    def for_api(self, viewer):
+        if viewer.is_anonymous:
+            liked = Value(False)
+        else:
+            liked = Exists(viewer.likes.filter(comment=OuterRef("pk")))
+        return (
+            self.visible_to(viewer)
+            .annotate(
+                liked=liked,
+                reply_count=Count("replies", filter=Q(replies__deleted_at__isnull=True)),
+            )
+            .select_related("author")
+        )
 
-    post = models.ForeignKey(
-        "posts.Post",
-        on_delete=models.CASCADE,
-        related_name="comments",
-        help_text="The post this comment belongs to.",
-    )
+
+class Comment(UUIDModel, CreatedAtModel, SoftDeleteModel):
+    post = models.ForeignKey(Post, on_delete=models.CASCADE, related_name="comments")
     author = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
-        related_name="comments",
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="comments"
     )
-    parent_comment = models.ForeignKey(
+    parent = models.ForeignKey(
         "self",
         on_delete=models.CASCADE,
         null=True,
         blank=True,
         related_name="replies",
-        help_text="Parent comment for nested replies. NULL for top-level comments.",
+        help_text="Empty for a top-level comment. Threads are one level deep.",
     )
-    content = models.TextField(
-        max_length=500,
-        help_text="Comment text. Max 500 characters.",
-    )
-    depth = models.PositiveSmallIntegerField(
-        default=0,
-        help_text="Nesting depth: 0=top-level, 1=reply, 2=reply-to-reply.",
-    )
-    like_count = models.PositiveIntegerField(default=0)
+    content = models.TextField(max_length=500)
+    edited_at = models.DateTimeField(null=True, blank=True, editable=False)
+    like_count = models.PositiveIntegerField(default=0, editable=False)
 
-    # Generic relation to likes
-    likes = GenericRelation("likes.Like", related_query_name="comment")
+    objects = CommentQuerySet.as_manager()
 
     class Meta:
-        ordering = ["created_at"]
         indexes = [
             models.Index(fields=["post", "created_at"]),
-            models.Index(fields=["parent_comment", "created_at"]),
+            models.Index(fields=["parent", "created_at"]),
         ]
 
     def __str__(self):
-        return f"Comment by @{self.author.username} on Post {self.post_id}"
+        return f"Comment {self.pk} on post {self.post_id}"

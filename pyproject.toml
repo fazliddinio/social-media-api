@@ -1,0 +1,53 @@
+[project]
+name = "social-media-api"
+version = "1.0.0"
+description = "REST API for a social network, built with Django and Django REST Framework."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "django>=5.2,<5.3",
+    "djangorestframework>=3.16",
+    "djangorestframework-simplejwt>=5.5",
+    "drf-spectacular>=0.28",
+    "django-cors-headers>=4.6",
+    "django-environ>=0.12",
+    "celery>=5.5",
+    "redis>=5.2",
+    "psycopg[binary]>=3.2",
+    "pillow>=11",
+    "gunicorn>=23",
+    "whitenoise>=6.8",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.3", "pytest-cov>=6", "pytest-django>=4.10", "ruff>=0.9"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "tests.settings"
+testpaths = ["tests"]
+addopts = "--strict-markers"
+
+[tool.coverage.run]
+source = ["apps", "common"]
+omit = ["*/migrations/*", "*/admin.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["migrations"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "DJ", "S", "SIM", "C4", "PT", "RUF"]
+ignore = ["RUF012"] # Django and DRF declare options as plain class attributes
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]
+"apps/users/management/commands/seed.py" = ["S311"] # demo data does not need secure randomness

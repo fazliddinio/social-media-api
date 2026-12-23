@@ -1,19 +1,10 @@
-"""
-Notification URL routes.
-"""
-
 from django.urls import path
 
-from .views import (
-    NotificationListView,
-    NotificationReadAllView,
-    NotificationReadView,
-    UnreadCountView,
-)
+from . import views
 
 urlpatterns = [
-    path("", NotificationListView.as_view(), name="notification-list"),
-    path("<int:notification_id>/read/", NotificationReadView.as_view(), name="notification-read"),
-    path("read-all/", NotificationReadAllView.as_view(), name="notification-read-all"),
-    path("unread-count/", UnreadCountView.as_view(), name="notification-unread-count"),
+    path("", views.NotificationListView.as_view(), name="notification-list"),
+    path("unread-count/", views.UnreadCountView.as_view(), name="unread-count"),
+    path("read/", views.ReadAllView.as_view(), name="read-all"),
+    path("<int:pk>/read/", views.ReadNotificationView.as_view(), name="notification-read"),
 ]

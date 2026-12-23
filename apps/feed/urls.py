@@ -1,13 +1,10 @@
-"""
-Feed URL routes.
-"""
-
 from django.urls import path
 
-from .views import ExploreFeedView, HashtagFeedView, PersonalizedFeedView
+from . import views
 
 urlpatterns = [
-    path("", PersonalizedFeedView.as_view(), name="feed-personalized"),
-    path("explore/", ExploreFeedView.as_view(), name="feed-explore"),
-    path("hashtags/<str:hashtag>/", HashtagFeedView.as_view(), name="feed-hashtag"),
+    path("feed/", views.HomeFeedView.as_view(), name="feed"),
+    path("feed/explore/", views.ExploreFeedView.as_view(), name="explore"),
+    path("hashtags/trending/", views.TrendingHashtagsView.as_view(), name="trending"),
+    path("hashtags/<str:name>/posts/", views.HashtagFeedView.as_view(), name="hashtag-posts"),
 ]

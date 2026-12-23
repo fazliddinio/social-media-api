@@ -1,100 +1,85 @@
-"""
-Pytest configuration and shared fixtures.
-
-WHY conftest.py at root: pytest discovers fixtures hierarchically.
-Placing common fixtures here makes them available to ALL test modules
-without explicit imports, following pytest best practices.
-"""
+import io
+import itertools
 
 import pytest
-from django.contrib.contenttypes.models import ContentType
+from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from django.core.files.uploadedfile import SimpleUploadedFile
+from PIL import Image
 from rest_framework.test import APIClient
 
-from tests.factories import (
-    CommentFactory,
-    FollowFactory,
-    PostFactory,
-    UserFactory,
-)
+from apps.posts.services import create_post
+from apps.relationships import services as relationships
+
+PASSWORD = "correct-horse-battery"
+numbers = itertools.count(1)
 
 
-# ── Fixtures ─────────────────────────────────────────
-
-
-@pytest.fixture
-def api_client():
-    """Unauthenticated REST framework test client."""
-    return APIClient()
+@pytest.fixture(autouse=True)
+def isolated(settings, tmp_path):
+    """Rate limits live in the cache and uploads on disk. Neither may leak between tests."""
+    settings.MEDIA_ROOT = str(tmp_path)
+    cache.clear()
 
 
 @pytest.fixture
-def user(db):
-    """A single verified, active user."""
-    return UserFactory(is_email_verified=True)
+def make_user(db):
+    def make(username=None, **extra):
+        username = username or f"user{next(numbers)}"
+        return get_user_model().objects.create_user(
+            f"{username}@example.com", username, PASSWORD, **extra
+        )
+
+    return make
 
 
 @pytest.fixture
-def other_user(db):
-    """A second verified user for relationship tests."""
-    return UserFactory(is_email_verified=True)
+def alice(make_user):
+    return make_user("alice")
 
 
 @pytest.fixture
-def private_user(db):
-    """A private-account user for follow-request tests."""
-    return UserFactory(is_email_verified=True, is_private=True)
+def bob(make_user):
+    return make_user("bob")
 
 
 @pytest.fixture
-def auth_client(api_client, user):
-    """
-    API client authenticated as `user` via JWT.
-    Uses force_authenticate which bypasses actual token generation,
-    keeping tests fast and focused on business logic.
-    """
-    api_client.force_authenticate(user=user)
-    return api_client
+def make_post(alice):
+    def make(content="hello", author=None, **extra):
+        return create_post(author or alice, content, **extra)
+
+    return make
 
 
 @pytest.fixture
-def other_auth_client(api_client, other_user):
-    """API client authenticated as `other_user`."""
-    client = APIClient()
-    client.force_authenticate(user=other_user)
+def api():
+    """api() is a visitor; api(user) is that user, already logged in."""
+
+    def client(user=None):
+        client = APIClient()
+        if user:
+            client.force_authenticate(user)
+        return client
+
     return client
 
 
 @pytest.fixture
-def post(user):
-    """A single post by `user`."""
-    return PostFactory(author=user)
+def befriend():
+    """Make one user an accepted follower of another, even when the account is private."""
+
+    def befriend(follower, followed):
+        follow = relationships.follow(follower, followed)
+        relationships.accept_request(follow)
+
+    return befriend
 
 
 @pytest.fixture
-def other_post(other_user):
-    """A post by `other_user`."""
-    return PostFactory(author=other_user)
+def make_image():
+    def make(name="photo.jpg", image_format="JPEG", size=(40, 20), **save_options):
+        output = io.BytesIO()
+        Image.new("RGB", size, "teal").save(output, image_format, **save_options)
+        return SimpleUploadedFile(name, output.getvalue(), f"image/{image_format.lower()}")
 
-
-@pytest.fixture
-def comment(user, post):
-    """A top-level comment on `post` by `user`."""
-    return CommentFactory(author=user, post=post)
-
-
-@pytest.fixture
-def follow(user, other_user):
-    """An accepted follow relationship: user → other_user."""
-    return FollowFactory(follower=user, following=other_user)
-
-
-@pytest.fixture
-def post_content_type(db):
-    """ContentType for the Post model — needed for generic-relation tests."""
-    return ContentType.objects.get(app_label="posts", model="post")
-
-
-@pytest.fixture
-def comment_content_type(db):
-    """ContentType for the Comment model."""
-    return ContentType.objects.get(app_label="comments", model="comment")
+    return make

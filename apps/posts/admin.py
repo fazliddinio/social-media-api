@@ -1,22 +1,21 @@
 from django.contrib import admin
-from .models import Post, Media
+
+from .models import Hashtag, Post, PostImage
 
 
-class MediaInline(admin.TabularInline):
-    model = Media
+class PostImageInline(admin.TabularInline):
+    model = PostImage
     extra = 0
 
 
 @admin.register(Post)
 class PostAdmin(admin.ModelAdmin):
-    list_display = ("id", "author", "post_type", "visibility", "like_count", "is_deleted", "created_at")
-    list_filter = ("post_type", "visibility", "is_deleted", "created_at")
-    search_fields = ("content", "author__username")
-    inlines = [MediaInline]
-    raw_id_fields = ("author", "parent_post")
+    list_display = ["id", "author", "kind", "visibility", "like_count", "created_at", "deleted_at"]
+    list_filter = ["visibility"]
+    list_select_related = ["author"]
+    search_fields = ["content", "author__username"]
+    raw_id_fields = ["author", "repost_of", "hashtags"]
+    inlines = [PostImageInline]
 
 
-@admin.register(Media)
-class MediaAdmin(admin.ModelAdmin):
-    list_display = ("id", "post", "media_type", "created_at")
-    list_filter = ("media_type",)
+admin.site.register(Hashtag)

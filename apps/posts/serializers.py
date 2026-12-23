@@ -1,206 +1,136 @@
-"""
-Post serializers — different serializers for list vs detail views.
-
-WHY lightweight list serializer: Feed endpoints may return 20+ posts.
-Including full author profiles, all media metadata, and reply threads
-for each post wastes bandwidth. The list serializer returns just enough
-to render a feed card; detail serializer returns everything.
-"""
-
 from rest_framework import serializers
 
-from apps.users.serializers import UserMinimalSerializer
-from .models import Media, Post
+from apps.users.serializers import UserSummarySerializer
+from common.images import UploadedImageField
+
+from . import services
+from .models import Post, PostImage
+
+MAX_IMAGES = 4
 
 
-class MediaSerializer(serializers.ModelSerializer):
-    """Serializer for media attachments."""
+class PostImageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PostImage
+        fields = ["file", "width", "height"]
+        read_only_fields = fields
+
+
+class EmbeddedPostSerializer(serializers.ModelSerializer):
+    """A post as it appears inside a repost or quote."""
+
+    kind = serializers.ChoiceField(choices=Post.Kind.choices, read_only=True)
+    author = UserSummarySerializer(read_only=True)
+    images = PostImageSerializer(many=True, read_only=True)
+    liked = serializers.BooleanField(read_only=True, help_text="Whether you like this post.")
 
     class Meta:
-        model = Media
+        model = Post
         fields = [
-            "id", "file", "media_type", "width", "height",
-            "duration", "thumbnail_url", "alt_text",
+            "id",
+            "kind",
+            "author",
+            "content",
+            "images",
+            "visibility",
+            "like_count",
+            "comment_count",
+            "repost_count",
+            "liked",
+            "created_at",
+            "edited_at",
         ]
-        read_only_fields = ["id", "width", "height", "duration", "thumbnail_url"]
+        read_only_fields = fields
 
 
-class MediaUploadSerializer(serializers.ModelSerializer):
-    """Serializer for uploading media files."""
+class PostSerializer(EmbeddedPostSerializer):
+    repost_of = EmbeddedPostSerializer(
+        read_only=True,
+        allow_null=True,
+        help_text="The original. Null if there is none, or if you can no longer see it.",
+    )
 
-    class Meta:
-        model = Media
-        fields = ["file", "media_type", "alt_text"]
+    class Meta(EmbeddedPostSerializer.Meta):
+        fields = [*EmbeddedPostSerializer.Meta.fields, "repost_of"]
+        read_only_fields = fields
 
-    def validate_file(self, value):
-        # Limit file size to 10MB
-        if value.size > 10 * 1024 * 1024:
-            raise serializers.ValidationError("File size must be under 10MB.")
-        return value
+
+class QuotablePostField(serializers.PrimaryKeyRelatedField):
+    def get_queryset(self):
+        return Post.objects.visible_to(self.context["request"].user)
+
+    def to_internal_value(self, data):
+        return shareable(super().to_internal_value(data))
+
+
+def shareable(post):
+    """What gets shared is the original, and only if everyone could already see it."""
+    if post.kind == Post.Kind.REPOST:
+        post = post.repost_of
+    if post.visibility != Post.Visibility.PUBLIC or post.author.is_private:
+        raise serializers.ValidationError("Only public posts can be shared.")
+    return post
 
 
 class PostCreateSerializer(serializers.ModelSerializer):
-    """
-    Serializer for creating posts.
-
-    Handles content validation, post type, and media upload.
-    The author is automatically set from the request context.
-    """
-
-    media_files = serializers.ListField(
-        child=serializers.FileField(),
-        required=False,
-        write_only=True,
-        max_length=4,
-        help_text="Up to 4 media files per post.",
+    repost_of = QuotablePostField(
+        required=False, help_text="Quote this post. To repost without a comment, use /repost/."
+    )
+    images = serializers.ListField(
+        child=UploadedImageField(), required=False, max_length=MAX_IMAGES, write_only=True
     )
 
     class Meta:
         model = Post
-        fields = [
-            "id", "content", "post_type", "parent_post",
-            "visibility", "media_files",
-        ]
-        read_only_fields = ["id"]
-
-    def validate_content(self, value):
-        """Sanitize HTML and validate length."""
-        from common.utils import sanitize_content
-        cleaned = sanitize_content(value)
-        if len(cleaned) > 280:
-            raise serializers.ValidationError(
-                "Post content must be 280 characters or fewer."
-            )
-        return cleaned
+        fields = ["content", "visibility", "repost_of", "images"]
 
     def validate(self, attrs):
-        """
-        Cross-field validation for post types.
-
-        - Reposts don't need content (but quote reposts do)
-        - Replies must have a parent_post
-        - Original posts can't have a parent_post
-        """
-        post_type = attrs.get("post_type", "original")
-        parent = attrs.get("parent_post")
-        content = attrs.get("content", "")
-
-        if post_type == "reply" and not parent:
-            raise serializers.ValidationError(
-                {"parent_post": "Replies must reference a parent post."}
-            )
-
-        if post_type == "repost" and not parent:
-            raise serializers.ValidationError(
-                {"parent_post": "Reposts must reference the original post."}
-            )
-
-        if post_type == "quote_repost" and not content:
-            raise serializers.ValidationError(
-                {"content": "Quote reposts must include a comment."}
-            )
-
-        if post_type == "original" and not content and not attrs.get("media_files"):
-            raise serializers.ValidationError(
-                "Posts must have either text content or media."
-            )
-
+        if not attrs.get("content"):
+            if attrs.get("repost_of"):
+                raise serializers.ValidationError({"content": "A quote needs a comment."})
+            if not attrs.get("images"):
+                raise serializers.ValidationError({"content": "Write something or add an image."})
         return attrs
 
     def create(self, validated_data):
-        media_files = validated_data.pop("media_files", [])
-        # Author is set from the view context, not from user input
-        validated_data["author"] = self.context["request"].user
-        post = Post.objects.create(**validated_data)
-
-        # Create media objects for uploaded files
-        for file in media_files:
-            content_type = getattr(file, "content_type", "")
-            if "video" in content_type:
-                media_type = "video"
-            elif "gif" in content_type:
-                media_type = "gif"
-            else:
-                media_type = "image"
-
-            Media.objects.create(
-                post=post,
-                file=file,
-                media_type=media_type,
-            )
-
-        return post
+        return services.create_post(author=self.context["request"].user, **validated_data)
 
 
-class PostListSerializer(serializers.ModelSerializer):
-    """
-    Lightweight serializer for post lists (feeds, timelines).
+class PostUpdateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Post
+        fields = ["content", "visibility"]
 
-    WHY minimal: In a feed of 20+ posts, including full author
-    profiles, complete media metadata, and nested replies for
-    each post would be wasteful. This serializer includes just
-    enough data to render a feed card.
-    """
+    def validate(self, attrs):
+        if self.instance.kind == Post.Kind.REPOST:
+            raise serializers.ValidationError({"detail": "A repost cannot be edited."})
+        if attrs.get("content") == "" and (
+            self.instance.kind == Post.Kind.QUOTE or not self.instance.images.exists()
+        ):
+            raise serializers.ValidationError({"content": "This post cannot be empty."})
+        return attrs
 
-    author = UserMinimalSerializer(read_only=True)
-    media = MediaSerializer(many=True, read_only=True)
-    is_liked = serializers.SerializerMethodField()
+    def update(self, post, validated_data):
+        return services.edit_post(post, **validated_data) if validated_data else post
+
+
+class DailyLikesSerializer(serializers.Serializer):
+    date = serializers.DateField()
+    likes = serializers.IntegerField()
+
+
+class PostStatsSerializer(serializers.ModelSerializer):
+    likes_by_day = DailyLikesSerializer(many=True, help_text="The last 7 days, oldest first.")
 
     class Meta:
         model = Post
-        fields = [
-            "id", "author", "content", "post_type", "parent_post",
-            "visibility", "media", "like_count", "comment_count",
-            "repost_count", "is_liked", "created_at",
-        ]
+        fields = ["like_count", "comment_count", "repost_count", "likes_by_day"]
         read_only_fields = fields
 
-    def get_is_liked(self, obj):
-        """Check if the requesting user has liked this post."""
-        request = self.context.get("request")
-        if not request or not request.user.is_authenticated:
-            return False
-        # Use prefetched data if available to avoid N+1 queries
-        if hasattr(obj, "_is_liked"):
-            return obj._is_liked
-        from apps.likes.models import Like
-        from django.contrib.contenttypes.models import ContentType
-        ct = ContentType.objects.get_for_model(Post)
-        return Like.objects.filter(
-            user=request.user, content_type=ct, object_id=obj.id
-        ).exists()
 
-
-class PostDetailSerializer(PostListSerializer):
-    """
-    Full post detail serializer — includes reply thread and
-    parent post info.
-    """
-
-    parent_post_detail = serializers.SerializerMethodField()
-    recent_replies = serializers.SerializerMethodField()
-
-    class Meta(PostListSerializer.Meta):
-        fields = PostListSerializer.Meta.fields + [
-            "parent_post_detail", "recent_replies", "updated_at",
-        ]
-
-    def get_parent_post_detail(self, obj):
-        """Include parent post data for replies and quote reposts."""
-        if obj.parent_post and not obj.parent_post.is_deleted:
-            return PostListSerializer(
-                obj.parent_post,
-                context=self.context,
-            ).data
-        return None
-
-    def get_recent_replies(self, obj):
-        """Include the 3 most recent replies for the post detail view."""
-        replies = (
-            obj.replies.filter(is_deleted=False)
-            .select_related("author")
-            .prefetch_related("media")[:3]
-        )
-        return PostListSerializer(
-            replies, many=True, context=self.context
-        ).data
+class MyStatsSerializer(serializers.Serializer):
+    posts = serializers.IntegerField()
+    likes_received = serializers.IntegerField()
+    comments_received = serializers.IntegerField()
+    reposts_received = serializers.IntegerField()
+    top_post = serializers.UUIDField(allow_null=True, help_text="Your most liked post.")

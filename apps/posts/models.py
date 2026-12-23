@@ -1,147 +1,133 @@
-"""
-Post and Media models.
-
-WHY separate Media model: Posts can have multiple media attachments.
-A separate model with a ForeignKey gives us flexibility to store
-metadata (dimensions, duration, alt text) per file, and supports
-any number of attachments.
-"""
-
 from django.conf import settings
-from django.contrib.contenttypes.fields import GenericRelation
+from django.contrib.auth.models import AnonymousUser
 from django.db import models
+from django.db.models import Exists, OuterRef, Prefetch, Q, Value
 
-from common.mixins import UUIDMixin, TimestampMixin, SoftDeleteMixin
+from apps.relationships.models import Block, Follow
+from common.models import CreatedAtModel, SoftDeleteModel, UUIDModel
 
 
-class Post(UUIDMixin, TimestampMixin, SoftDeleteMixin, models.Model):
-    """
-    Core content model — the "tweet" or "post" of the platform.
+class PostQuerySet(models.QuerySet):
+    """The only place that decides who can see a post. Every endpoint starts from visible_to()."""
 
-    Supports four post types:
-    - original: a standalone post
-    - repost: sharing someone else's post (no additional content)
-    - quote_repost: sharing with added commentary
-    - reply: a response to another post (threaded conversation)
-    """
+    def visible_to(self, viewer):
+        # A plain repost has nothing of its own to show, so it disappears along with its original.
+        originals = Post.objects.all()._readable_by(viewer).filter(pk=OuterRef("repost_of"))
+        return self._readable_by(viewer).filter(
+            ~Q(content="") | Q(repost_of__isnull=True) | Exists(originals)
+        )
 
-    class PostType(models.TextChoices):
-        ORIGINAL = "original", "Original"
-        REPOST = "repost", "Repost"
-        QUOTE_REPOST = "quote_repost", "Quote Repost"
-        REPLY = "reply", "Reply"
+    def public(self):
+        return self.visible_to(AnonymousUser())
 
+    def _readable_by(self, viewer):
+        posts = self.filter(deleted_at__isnull=True, author__is_active=True)
+        public = Q(visibility=Post.Visibility.PUBLIC, author__is_private=False)
+        if viewer.is_anonymous:
+            return posts.filter(public)
+
+        follows_author = Follow.objects.filter(
+            follower=viewer, followed=OuterRef("author"), status=Follow.Status.ACCEPTED
+        )
+        shared_with_followers = ~Q(visibility=Post.Visibility.PRIVATE) & Exists(follows_author)
+        return posts.filter(
+            Q(author=viewer) | public | shared_with_followers,
+            ~Exists(Block.objects.between(viewer, OuterRef("author"))),
+        )
+
+    def for_api(self, viewer):
+        """visible_to() plus everything the serializer needs, in a fixed number of queries."""
+        originals = Post.objects.all()._readable_by(viewer)._with_details(viewer)
+        return (
+            self.visible_to(viewer)
+            ._with_details(viewer)
+            .prefetch_related(Prefetch("repost_of", queryset=originals))
+        )
+
+    def _with_details(self, viewer):
+        if viewer.is_anonymous:
+            liked = Value(False)
+        else:
+            liked = Exists(viewer.likes.filter(post=OuterRef("pk")))
+        return self.annotate(liked=liked).select_related("author").prefetch_related("images")
+
+
+class Post(UUIDModel, CreatedAtModel, SoftDeleteModel):
     class Visibility(models.TextChoices):
-        PUBLIC = "public", "Public"
-        FOLLOWERS_ONLY = "followers_only", "Followers Only"
-        PRIVATE = "private", "Private"
+        PUBLIC = "public"
+        FOLLOWERS = "followers"
+        PRIVATE = "private", "Only me"
+
+    class Kind(models.TextChoices):
+        POST = "post"
+        REPOST = "repost"
+        QUOTE = "quote"
 
     author = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
-        related_name="posts",
-        help_text="User who created this post.",
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="posts"
     )
-    content = models.TextField(
-        max_length=280,
-        blank=True,
-        help_text="Post text content. Max 280 characters (like Twitter).",
-    )
-    post_type = models.CharField(
-        max_length=15,
-        choices=PostType.choices,
-        default=PostType.ORIGINAL,
-        db_index=True,
-    )
-    parent_post = models.ForeignKey(
-        "self",
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name="replies",
-        help_text="Parent post for replies and quotes. NULL for original posts.",
-    )
+    content = models.TextField(max_length=280, blank=True)
     visibility = models.CharField(
-        max_length=15,
-        choices=Visibility.choices,
-        default=Visibility.PUBLIC,
-        db_index=True,
+        max_length=10, choices=Visibility.choices, default=Visibility.PUBLIC
     )
+    repost_of = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="reposts"
+    )
+    hashtags = models.ManyToManyField("Hashtag", related_name="posts", blank=True)
+    edited_at = models.DateTimeField(null=True, blank=True, editable=False)
 
-    # ── Denormalized Counters ────────────────────────
-    # WHY denormalized: Counting via JOINs (COUNT(*)) on every post
-    # view is expensive. These counters are updated atomically using
-    # F() expressions when likes/comments/reposts change.
-    like_count = models.PositiveIntegerField(default=0, db_index=True)
-    comment_count = models.PositiveIntegerField(default=0)
-    repost_count = models.PositiveIntegerField(default=0)
+    # Kept up to date by the services in this app, apps.likes and apps.comments.
+    like_count = models.PositiveIntegerField(default=0, editable=False)
+    comment_count = models.PositiveIntegerField(default=0, editable=False)
+    repost_count = models.PositiveIntegerField(default=0, editable=False)
 
-    # Generic relation to likes — allows reverse lookups: post.likes.all()
-    likes = GenericRelation("likes.Like", related_query_name="post")
+    objects = PostQuerySet.as_manager()
 
     class Meta:
-        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["author", "repost_of"],
+                condition=Q(content="", deleted_at__isnull=True),
+                name="repost_once",
+            ),
+        ]
         indexes = [
-            models.Index(fields=["-created_at", "author"]),
             models.Index(fields=["author", "-created_at"]),
-            models.Index(fields=["post_type", "-created_at"]),
-            models.Index(fields=["-like_count"]),
+            models.Index(fields=["-created_at"]),
         ]
 
     def __str__(self):
-        return f"Post by @{self.author.username}: {self.content[:50]}"
+        return f"{self.get_kind_display()} {self.pk}"
+
+    def get_kind_display(self):
+        return self.kind.label
+
+    @property
+    def kind(self):
+        if self.repost_of_id is None:
+            return self.Kind.POST
+        return self.Kind.QUOTE if self.content else self.Kind.REPOST
 
 
-class Media(UUIDMixin, TimestampMixin, models.Model):
-    """
-    Media attachments for posts (images, videos, GIFs).
+def post_image_path(image, filename):
+    return f"posts/{filename}"
 
-    WHY a separate model: Each media file needs its own metadata
-    (dimensions, thumbnails, alt text). A ManyToMany or separate
-    table is cleaner than JSONField for this structured data.
-    """
 
-    class MediaType(models.TextChoices):
-        IMAGE = "image", "Image"
-        VIDEO = "video", "Video"
-        GIF = "gif", "GIF"
-
-    post = models.ForeignKey(
-        Post,
-        on_delete=models.CASCADE,
-        related_name="media",
-        help_text="Post this media is attached to.",
-    )
-    file = models.FileField(
-        upload_to="posts/media/%Y/%m/",
-        help_text="The media file. Uploaded to S3 in production.",
-    )
-    media_type = models.CharField(
-        max_length=5,
-        choices=MediaType.choices,
-        default=MediaType.IMAGE,
-    )
-    width = models.PositiveIntegerField(null=True, blank=True)
-    height = models.PositiveIntegerField(null=True, blank=True)
-    duration = models.FloatField(
-        null=True,
-        blank=True,
-        help_text="Duration in seconds (for video/gif).",
-    )
-    thumbnail_url = models.URLField(
-        max_length=500,
-        blank=True,
-        help_text="Auto-generated thumbnail for videos.",
-    )
-    alt_text = models.CharField(
-        max_length=300,
-        blank=True,
-        help_text="Accessibility description for screen readers.",
-    )
+class PostImage(models.Model):
+    post = models.ForeignKey(Post, on_delete=models.CASCADE, related_name="images")
+    file = models.ImageField(upload_to=post_image_path, width_field="width", height_field="height")
+    width = models.PositiveIntegerField(editable=False)
+    height = models.PositiveIntegerField(editable=False)
 
     class Meta:
-        ordering = ["created_at"]
-        verbose_name_plural = "media"
+        ordering = ["id"]
 
     def __str__(self):
-        return f"{self.media_type} for Post {self.post_id}"
+        return self.file.name
+
+
+class Hashtag(models.Model):
+    name = models.CharField(max_length=50, unique=True)
+
+    def __str__(self):
+        return f"#{self.name}"

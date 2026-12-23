@@ -1,280 +1,183 @@
-"""
-User serializers — different serializers for different contexts.
-
-WHY multiple serializers:
-- Registration needs write-only password fields + validation.
-- Public profile hides sensitive fields (email, date_of_birth).
-- Private profile (own account) shows everything.
-- Update serializer handles file uploads separately.
-This follows the principle of least privilege — never expose more data than needed.
-"""
-
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from rest_framework import serializers
-from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
+
+from apps.relationships.models import Follow
+from common.images import UploadedImageField
+
+from .models import username_validator
+from .tokens import user_from_email_token, user_from_reset_token
 
 User = get_user_model()
 
 
-class UserRegistrationSerializer(serializers.ModelSerializer):
-    """
-    Handles user registration with proper validation.
+class LowercaseEmailField(serializers.EmailField):
+    def to_internal_value(self, data):
+        return super().to_internal_value(data).lower()
 
-    WHY write_only password fields: Passwords should NEVER appear
-    in API responses. write_only=True ensures DRF excludes them
-    from serialized output.
-    """
 
-    password = serializers.CharField(
-        write_only=True,
-        min_length=8,
-        help_text="At least 8 characters. Validated against Django's password validators.",
+class LowercaseCharField(serializers.CharField):
+    def to_internal_value(self, data):
+        return super().to_internal_value(data).lower()
+
+
+def check_password_strength(password, user, field):
+    try:
+        validate_password(password, user=user)
+    except DjangoValidationError as error:
+        raise serializers.ValidationError({field: error.messages}) from error
+
+
+class UserSummarySerializer(serializers.ModelSerializer):
+    """The short form shown next to posts, comments and notifications."""
+
+    class Meta:
+        model = User
+        fields = ["id", "username", "display_name", "avatar"]
+        read_only_fields = fields
+
+
+class ProfileSerializer(serializers.ModelSerializer):
+    follow_status = serializers.ChoiceField(
+        choices=Follow.Status.choices,
+        read_only=True,
+        allow_null=True,
+        help_text="Your follow of this user. Null if you do not follow them.",
     )
-    password_confirm = serializers.CharField(
-        write_only=True,
-        help_text="Must match the password field.",
-    )
+    follows_you = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = User
         fields = [
-            "id", "email", "username", "display_name",
-            "password", "password_confirm",
+            "id",
+            "username",
+            "display_name",
+            "bio",
+            "website",
+            "avatar",
+            "is_private",
+            "followers_count",
+            "following_count",
+            "follow_status",
+            "follows_you",
+            "created_at",
         ]
-        read_only_fields = ["id"]
+        read_only_fields = fields
 
-    def validate_email(self, value):
-        """Normalize email to lowercase to prevent duplicate accounts."""
-        return value.lower()
 
-    def validate_username(self, value):
-        """Ensure username contains only valid characters."""
-        if not value.isalnum() and "_" not in value:
-            raise serializers.ValidationError(
-                "Username may only contain letters, numbers, and underscores."
-            )
-        if len(value) < 3:
-            raise serializers.ValidationError(
-                "Username must be at least 3 characters long."
-            )
-        return value.lower()
+class SuggestionSerializer(ProfileSerializer):
+    mutual_count = serializers.IntegerField(
+        read_only=True, help_text="How many people you follow also follow this user."
+    )
+
+    class Meta(ProfileSerializer.Meta):
+        fields = [*ProfileSerializer.Meta.fields, "mutual_count"]
+        read_only_fields = fields
+
+
+class MeSerializer(serializers.ModelSerializer):
+    avatar = UploadedImageField(required=False)
+
+    class Meta:
+        model = User
+        fields = [
+            "id",
+            "email",
+            "email_verified",
+            "username",
+            "display_name",
+            "bio",
+            "website",
+            "avatar",
+            "is_private",
+            "followers_count",
+            "following_count",
+            "created_at",
+        ]
+        read_only_fields = [
+            "id",
+            "email",
+            "email_verified",
+            "username",
+            "followers_count",
+            "following_count",
+            "created_at",
+        ]
+
+    def update(self, user, validated_data):
+        old_avatar = user.avatar.name if "avatar" in validated_data else ""
+        user = super().update(user, validated_data)
+        if old_avatar:
+            transaction.on_commit(lambda: user.avatar.storage.delete(old_avatar), robust=True)
+        return user
+
+
+class RegisterSerializer(serializers.ModelSerializer):
+    email = LowercaseEmailField()
+    username = LowercaseCharField(validators=[username_validator])
+    password = serializers.CharField(write_only=True, style={"input_type": "password"})
+
+    class Meta:
+        model = User
+        fields = ["id", "email", "username", "display_name", "password"]
+
+    def validate_email(self, email):
+        if User.objects.filter(email=email).exists():
+            raise serializers.ValidationError("An account with this email already exists.")
+        return email
+
+    def validate_username(self, username):
+        if User.objects.filter(username=username).exists():
+            raise serializers.ValidationError("This username is taken.")
+        return username
 
     def validate(self, attrs):
-        """Cross-field validation: passwords must match."""
-        if attrs["password"] != attrs["password_confirm"]:
-            raise serializers.ValidationError(
-                {"password_confirm": "Passwords do not match."}
-            )
-        # Run Django's built-in password validators (length, common passwords, etc.)
-        validate_password(attrs["password"])
+        profile = {key: value for key, value in attrs.items() if key != "password"}
+        check_password_strength(attrs["password"], User(**profile), "password")
         return attrs
 
     def create(self, validated_data):
-        validated_data.pop("password_confirm")
         return User.objects.create_user(**validated_data)
 
 
-class UserPublicSerializer(serializers.ModelSerializer):
-    """
-    Read-only serializer for public-facing user profiles.
-
-    WHY a separate public serializer: Other users should NOT see
-    email, date_of_birth, or other private fields. This serializer
-    only exposes what's appropriate for a public profile page.
-    """
-
-    is_following = serializers.SerializerMethodField()
-
-    class Meta:
-        model = User
-        fields = [
-            "id", "username", "display_name", "bio", "avatar",
-            "cover_image", "is_verified", "is_private", "website_url",
-            "followers_count", "following_count", "posts_count",
-            "is_following", "created_at",
-        ]
-        read_only_fields = fields
-
-    def get_is_following(self, obj):
-        """Check if the requesting user follows this profile."""
-        request = self.context.get("request")
-        if not request or not request.user.is_authenticated:
-            return False
-        if request.user == obj:
-            return None  # Don't show follow status on own profile
-
-        from apps.follows.models import Follow
-
-        return Follow.objects.filter(
-            follower=request.user,
-            following=obj,
-            status="accepted",
-        ).exists()
-
-
-class UserPrivateSerializer(serializers.ModelSerializer):
-    """
-    Full profile serializer for the account owner.
-    Includes all fields including sensitive ones like email.
-    """
-
-    class Meta:
-        model = User
-        fields = [
-            "id", "email", "username", "display_name", "bio",
-            "avatar", "cover_image", "is_verified", "is_email_verified",
-            "is_private", "website_url", "date_of_birth",
-            "followers_count", "following_count", "posts_count",
-            "last_active", "created_at", "updated_at",
-        ]
-        read_only_fields = [
-            "id", "email", "is_verified", "is_email_verified",
-            "followers_count", "following_count", "posts_count",
-            "last_active", "created_at", "updated_at",
-        ]
-
-
-class UserUpdateSerializer(serializers.ModelSerializer):
-    """
-    Serializer for profile updates (PUT/PATCH).
-
-    WHY separate from private serializer: Update operations
-    need different field settings (some fields should be writable
-    here but read-only in the private serializer, like avatar).
-    """
-
-    class Meta:
-        model = User
-        fields = [
-            "display_name", "bio", "avatar", "cover_image",
-            "is_private", "website_url", "date_of_birth",
-        ]
-
-    def validate_bio(self, value):
-        from common.utils import sanitize_content
-        return sanitize_content(value)
-
-
-class UserAvatarSerializer(serializers.ModelSerializer):
-    """
-    Dedicated serializer for avatar upload.
-    Accepts multipart/form-data with a single image file.
-    """
-
-    class Meta:
-        model = User
-        fields = ["avatar"]
-
-    def validate_avatar(self, value):
-        # Limit file size to 5MB
-        if value.size > 5 * 1024 * 1024:
-            raise serializers.ValidationError("Avatar image must be under 5MB.")
-        # Validate file type
-        valid_types = ["image/jpeg", "image/png", "image/webp"]
-        if value.content_type not in valid_types:
-            raise serializers.ValidationError(
-                "Avatar must be JPEG, PNG, or WebP format."
-            )
-        return value
-
-
 class ChangePasswordSerializer(serializers.Serializer):
-    """
-    Password change serializer.
+    current_password = serializers.CharField(write_only=True)
+    new_password = serializers.CharField(write_only=True)
 
-    WHY require old_password: Prevents unauthorized password changes
-    if someone gains access to an authenticated session. The old
-    password acts as re-authentication.
-    """
-
-    old_password = serializers.CharField(required=True, write_only=True)
-    new_password = serializers.CharField(required=True, write_only=True, min_length=8)
-    new_password_confirm = serializers.CharField(required=True, write_only=True)
-
-    def validate_old_password(self, value):
-        user = self.context["request"].user
-        if not user.check_password(value):
-            raise serializers.ValidationError("Current password is incorrect.")
-        return value
+    def validate_current_password(self, password):
+        if not self.context["request"].user.check_password(password):
+            raise serializers.ValidationError("This is not your current password.")
+        return password
 
     def validate(self, attrs):
-        if attrs["new_password"] != attrs["new_password_confirm"]:
-            raise serializers.ValidationError(
-                {"new_password_confirm": "New passwords do not match."}
-            )
-        validate_password(attrs["new_password"])
+        check_password_strength(attrs["new_password"], self.context["request"].user, "new_password")
         return attrs
 
 
-class PasswordResetRequestSerializer(serializers.Serializer):
-    """Request a password reset email."""
-    email = serializers.EmailField()
+class RequestPasswordResetSerializer(serializers.Serializer):
+    email = LowercaseEmailField()
 
 
-class PasswordResetConfirmSerializer(serializers.Serializer):
-    """Confirm password reset with token."""
-    token = serializers.CharField()
-    new_password = serializers.CharField(min_length=8, write_only=True)
-    new_password_confirm = serializers.CharField(write_only=True)
+class ResetPasswordSerializer(serializers.Serializer):
+    user = serializers.CharField(write_only=True)
+    token = serializers.CharField(write_only=True)
+    new_password = serializers.CharField(write_only=True)
 
     def validate(self, attrs):
-        if attrs["new_password"] != attrs["new_password_confirm"]:
-            raise serializers.ValidationError(
-                {"new_password_confirm": "Passwords do not match."}
-            )
-        validate_password(attrs["new_password"])
-        return attrs
+        user = user_from_reset_token(attrs["user"], attrs["token"])
+        if user is None:
+            raise serializers.ValidationError({"token": "This link is invalid or has expired."})
+        check_password_strength(attrs["new_password"], user, "new_password")
+        return {"user": user, "new_password": attrs["new_password"]}
 
 
-class EmailVerifySerializer(serializers.Serializer):
-    """Verify email with signed token."""
-    token = serializers.CharField()
-
-
-class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
-    """
-    Customizes the JWT payload to include useful user info.
-
-    WHY custom claims: The default JWT only contains user_id and exp.
-    Adding username and email means the frontend can display user info
-    from the token without making an extra API call.
-    """
-
-    @classmethod
-    def get_token(cls, user):
-        token = super().get_token(user)
-
-        # Add custom claims to the token payload
-        token["username"] = user.username
-        token["email"] = user.email
-        token["is_verified"] = user.is_verified
-
-        return token
+class VerifyEmailSerializer(serializers.Serializer):
+    token = serializers.CharField(write_only=True)
 
     def validate(self, attrs):
-        data = super().validate(attrs)
-
-        # Add user info to the response body (not just the token)
-        data["user"] = {
-            "id": str(self.user.id),
-            "username": self.user.username,
-            "email": self.user.email,
-            "display_name": self.user.full_display_name,
-            "avatar": self.user.avatar.url if self.user.avatar else None,
-            "is_verified": self.user.is_verified,
-        }
-
-        return data
-
-
-class UserMinimalSerializer(serializers.ModelSerializer):
-    """
-    Minimal user serializer for embedding in other responses
-    (e.g., post author, comment author, notification sender).
-    """
-
-    class Meta:
-        model = User
-        fields = ["id", "username", "display_name", "avatar", "is_verified"]
-        read_only_fields = fields
+        user = user_from_email_token(attrs["token"])
+        if user is None:
+            raise serializers.ValidationError({"token": "This link is invalid or has expired."})
+        return {"user": user}

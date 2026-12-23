@@ -1,29 +1,15 @@
-"""
-Post URL routes.
-"""
+from django.urls import path
+from rest_framework.routers import SimpleRouter
 
-from django.urls import include, path
-from rest_framework.routers import DefaultRouter
+from apps.likes.views import PostLikersView, PostLikeView
 
-from apps.comments.views import PostCommentListCreateView
-from apps.likes.urls import post_like_patterns
-from .views import (
-    PostViewSet,
-    UserLikedPostsView,
-    UserMediaPostsView,
-    UserPostsViewSet,
-)
+from .views import PostViewSet
 
-router = DefaultRouter()
-router.register("", PostViewSet, basename="posts")
+router = SimpleRouter(use_regex_path=False)
+router.register("", PostViewSet, basename="post")
 
 urlpatterns = [
-    # Like endpoints for posts (POST toggle + GET list)
-    path("", include(post_like_patterns)),
-
-    # Comments on a post
-    path("<uuid:post_id>/comments/", PostCommentListCreateView.as_view(), name="post-comments"),
-
-    # Post CRUD + actions (repost, quote, replies)
-    path("", include(router.urls)),
+    path("<uuid:pk>/like/", PostLikeView.as_view(), name="post-like"),
+    path("<uuid:post_id>/likes/", PostLikersView.as_view(), name="post-likers"),
+    *router.urls,
 ]

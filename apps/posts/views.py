@@ -1,329 +1,151 @@
-"""
-Post views — CRUD operations, reposts, and user timelines.
-"""
+from datetime import timedelta
 
 from django.contrib.auth import get_user_model
-from django.db.models import Exists, OuterRef, Q
-from rest_framework import generics, status, viewsets
+from django.db.models import Count, Sum
+from django.db.models.functions import Coalesce, TruncDate
+from django.utils import timezone
+from drf_spectacular.utils import extend_schema, extend_schema_view
+from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.filters import SearchFilter
+from rest_framework.generics import GenericAPIView, ListAPIView, get_object_or_404
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
-from drf_spectacular.utils import extend_schema
 
-from common.exceptions import ResourceNotFound
-from common.pagination import StandardPagination
-from common.permissions import IsOwnerOrReadOnly, IsNotBlocked
-from common.throttling import PostCreateThrottle
+from common.permissions import IsAuthor
+from common.views import ChildListMixin
 
-from .filters import PostFilter
+from . import services
 from .models import Post
 from .serializers import (
+    MyStatsSerializer,
     PostCreateSerializer,
-    PostDetailSerializer,
-    PostListSerializer,
+    PostSerializer,
+    PostStatsSerializer,
+    PostUpdateSerializer,
+    shareable,
 )
 
 User = get_user_model()
 
 
-class PostViewSet(viewsets.ModelViewSet):
-    """
-    Post CRUD operations.
-
-    Uses select_related and prefetch_related to prevent N+1 queries.
-    Different serializers for create, list, and detail views.
-    """
-
-    pagination_class = StandardPagination
-    lookup_field = "id"
-
-    # ── Filtering & Search ───────────────────────────
-    search_fields = ["content", "author__username", "author__display_name"]
-    filterset_class = PostFilter
-    ordering_fields = ["created_at", "like_count", "comment_count"]
-    ordering = ["-created_at"]
+@extend_schema(tags=["Posts"])
+@extend_schema_view(
+    list=extend_schema(summary="List the newest posts you can see"),
+    retrieve=extend_schema(summary="Get a post"),
+    create=extend_schema(summary="Write a post, or quote one", responses={201: PostSerializer}),
+    partial_update=extend_schema(
+        summary="Edit your post", request=PostUpdateSerializer, responses=PostSerializer
+    ),
+    destroy=extend_schema(summary="Delete your post"),
+)
+class PostViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.DestroyModelMixin,
+    viewsets.GenericViewSet,
+):
+    serializer_class = PostSerializer
+    queryset = Post.objects.all()
+    filter_backends = [SearchFilter]
+    search_fields = ["content"]
+    lookup_value_converter = "uuid"
 
     def get_queryset(self):
-        """
-        Build an optimized queryset with eager loading.
-
-        WHY select_related/prefetch_related: Without these, accessing
-        post.author and post.media for 20 posts in a list would trigger
-        20+20 = 40 extra queries. With eager loading, it's just 3 queries total.
-        """
-        qs = (
-            Post.objects.filter(is_deleted=False)
-            .select_related("author", "parent_post", "parent_post__author")
-            .prefetch_related("media")
-        )
-
-        # Filter out blocked users' content
-        if self.request.user.is_authenticated:
-            from apps.users.models import Block
-
-            blocked_users = Block.objects.filter(
-                Q(blocker=self.request.user) | Q(blocked=self.request.user)
-            ).values_list("blocker_id", "blocked_id")
-
-            blocked_ids = set()
-            for blocker_id, blocked_id in blocked_users:
-                blocked_ids.add(blocker_id)
-                blocked_ids.add(blocked_id)
-            blocked_ids.discard(self.request.user.id)
-
-            if blocked_ids:
-                qs = qs.exclude(author_id__in=blocked_ids)
-
-        # For list view, only show public posts (or own posts + followed users)
-        if self.action == "list":
-            if self.request.user.is_authenticated:
-                from apps.follows.models import Follow
-
-                following_ids = Follow.objects.filter(
-                    follower=self.request.user,
-                    status="accepted",
-                ).values_list("following_id", flat=True)
-
-                qs = qs.filter(
-                    Q(visibility="public")
-                    | Q(author=self.request.user)
-                    | Q(author_id__in=following_ids, visibility="followers_only")
-                )
-            else:
-                qs = qs.filter(visibility="public")
-
-        return qs
-
-    def get_serializer_class(self):
-        if self.action == "create":
-            return PostCreateSerializer
-        if self.action in ("retrieve",):
-            return PostDetailSerializer
-        return PostListSerializer
+        return Post.objects.for_api(self.request.user)
 
     def get_permissions(self):
-        if self.action in ("list", "retrieve", "replies"):
+        if self.action in ("list", "retrieve"):
             return [AllowAny()]
-        if self.action in ("update", "partial_update", "destroy"):
-            return [IsAuthenticated(), IsOwnerOrReadOnly()]
+        if self.action in ("partial_update", "destroy", "stats"):
+            return [IsAuthenticated(), IsAuthor()]
         return [IsAuthenticated()]
 
     def get_throttles(self):
-        if self.action == "create":
-            return [PostCreateThrottle()]
+        self.throttle_scope = "posting" if self.action == "create" else None
         return super().get_throttles()
 
-    @extend_schema(summary="List public posts", tags=["Posts"])
-    def list(self, request, *args, **kwargs):
-        return super().list(request, *args, **kwargs)
+    def respond_with(self, post, code=status.HTTP_200_OK):
+        """Read the post back the way every other endpoint shows it."""
+        return Response(self.get_serializer(self.get_queryset().get(pk=post.pk)).data, status=code)
 
-    @extend_schema(summary="Create a new post", tags=["Posts"])
-    def create(self, request, *args, **kwargs):
-        return super().create(request, *args, **kwargs)
+    @extend_schema(request=PostCreateSerializer)
+    def create(self, request):
+        serializer = PostCreateSerializer(data=request.data, context=self.get_serializer_context())
+        serializer.is_valid(raise_exception=True)
+        return self.respond_with(serializer.save(), status.HTTP_201_CREATED)
 
-    @extend_schema(summary="Get post details", tags=["Posts"])
-    def retrieve(self, request, *args, **kwargs):
-        return super().retrieve(request, *args, **kwargs)
+    def partial_update(self, request, pk):
+        serializer = PostUpdateSerializer(self.get_object(), data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        return self.respond_with(serializer.save())
 
-    @extend_schema(summary="Update post", tags=["Posts"])
-    def update(self, request, *args, **kwargs):
-        return super().update(request, *args, **kwargs)
+    def perform_destroy(self, post):
+        services.delete_post(post)
 
-    @extend_schema(summary="Partial update post", tags=["Posts"])
-    def partial_update(self, request, *args, **kwargs):
-        return super().partial_update(request, *args, **kwargs)
+    @extend_schema(summary="Repost", request=None, responses=PostSerializer)
+    @action(detail=True, methods=["put"], filter_backends=[])
+    def repost(self, request, pk):
+        return self.respond_with(services.repost(request.user, shareable(self.get_object())))
 
-    @extend_schema(summary="Soft delete post", tags=["Posts"])
-    def destroy(self, request, *args, **kwargs):
-        """Soft delete — mark as deleted instead of removing from DB."""
+    @extend_schema(summary="Undo a repost", responses={204: None})
+    @repost.mapping.delete
+    def undo_repost(self, request, pk):
         post = self.get_object()
-        post.soft_delete()
+        services.undo_repost(
+            request.user, post.repost_of if post.kind == Post.Kind.REPOST else post
+        )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
-    @extend_schema(summary="Get post replies (threaded)", tags=["Posts"])
-    @action(detail=True, methods=["get"], url_path="replies")
-    def replies(self, request, id=None):
-        """Get threaded replies for a post."""
+    @extend_schema(summary="See how your post is doing", responses=PostStatsSerializer)
+    @action(detail=True, filter_backends=[], serializer_class=PostStatsSerializer)
+    def stats(self, request, pk):
         post = self.get_object()
-        replies = (
-            Post.objects.filter(
-                parent_post=post,
-                post_type="reply",
-                is_deleted=False,
-            )
-            .select_related("author")
-            .prefetch_related("media")
+        week_ago = timezone.now() - timedelta(days=7)
+        post.likes_by_day = (
+            post.likes.filter(created_at__gte=week_ago)
+            .values(date=TruncDate("created_at"))
+            .annotate(likes=Count("id"))
+            .order_by("date")
         )
-        page = self.paginate_queryset(replies)
-        serializer = PostListSerializer(page, many=True, context={"request": request})
-        return self.get_paginated_response(serializer.data)
-
-    @extend_schema(summary="Repost (retweet)", tags=["Posts"])
-    @action(detail=True, methods=["post"], url_path="repost")
-    def repost(self, request, id=None):
-        """
-        Create a repost (like a retweet — no additional content).
-
-        WHY separate endpoint: Reposts have specific business logic
-        (can't repost your own post, can't repost twice).
-        """
-        original = self.get_object()
-
-        # Prevent self-repost
-        if original.author == request.user:
-            return Response(
-                {"detail": "You cannot repost your own post."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # Prevent duplicate reposts
-        existing = Post.objects.filter(
-            author=request.user,
-            parent_post=original,
-            post_type="repost",
-            is_deleted=False,
-        ).exists()
-        if existing:
-            return Response(
-                {"detail": "You have already reposted this."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        repost = Post.objects.create(
-            author=request.user,
-            parent_post=original,
-            post_type="repost",
-            visibility=original.visibility,
-        )
-
-        return Response(
-            PostDetailSerializer(repost, context={"request": request}).data,
-            status=status.HTTP_201_CREATED,
-        )
-
-    @extend_schema(summary="Quote repost with comment", tags=["Posts"])
-    @action(detail=True, methods=["post"], url_path="quote")
-    def quote(self, request, id=None):
-        """Quote repost — share with added commentary."""
-        original = self.get_object()
-        content = request.data.get("content", "")
-
-        if not content:
-            return Response(
-                {"detail": "Quote reposts must include a comment."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        from common.utils import sanitize_content
-        content = sanitize_content(content)
-
-        quote = Post.objects.create(
-            author=request.user,
-            content=content,
-            parent_post=original,
-            post_type="quote_repost",
-        )
-
-        return Response(
-            PostDetailSerializer(quote, context={"request": request}).data,
-            status=status.HTTP_201_CREATED,
-        )
+        return Response(self.get_serializer(post).data)
 
 
-class UserPostsViewSet(viewsets.ReadOnlyModelViewSet):
-    """
-    User-specific post views — a user's timeline, liked posts, and media posts.
-    """
-
-    serializer_class = PostListSerializer
-    pagination_class = StandardPagination
+@extend_schema(tags=["Posts"], summary="List a user's posts")
+class UserPostsView(ChildListMixin, ListAPIView):
+    serializer_class = PostSerializer
     permission_classes = [AllowAny]
+    queryset = Post.objects.all()
 
-    def get_queryset(self):
-        username = self.kwargs.get("username")
-        try:
-            user = User.objects.get(username=username, is_active=True)
-        except User.DoesNotExist:
-            raise ResourceNotFound("User not found.")
-
-        base_qs = (
-            Post.objects.filter(author=user, is_deleted=False)
-            .select_related("author", "parent_post__author")
-            .prefetch_related("media")
+    def get_children(self):
+        viewer = self.request.user
+        author = get_object_or_404(
+            User.objects.visible_to(viewer), username=self.kwargs["username"]
         )
-
-        # Private account check
-        if user.is_private and (
-            not self.request.user.is_authenticated
-            or self.request.user != user
-        ):
-            from apps.follows.models import Follow
-            is_follower = Follow.objects.filter(
-                follower=self.request.user,
-                following=user,
-                status="accepted",
-            ).exists() if self.request.user.is_authenticated else False
-
-            if not is_follower:
-                return Post.objects.none()
-
-        return base_qs
-
-    @extend_schema(summary="Get user's posts", tags=["Posts"])
-    def list(self, request, *args, **kwargs):
-        return super().list(request, *args, **kwargs)
+        return Post.objects.for_api(viewer).filter(author=author)
 
 
-class UserLikedPostsView(generics.ListAPIView):
-    """Posts liked by a specific user."""
+@extend_schema(tags=["Posts"], summary="List posts you liked")
+class LikedPostsView(ChildListMixin, ListAPIView):
+    serializer_class = PostSerializer
+    queryset = Post.objects.all()
 
-    serializer_class = PostListSerializer
-    pagination_class = StandardPagination
-    permission_classes = [AllowAny]
+    def get_children(self):
+        viewer = self.request.user
+        return Post.objects.for_api(viewer).filter(pk__in=viewer.likes.values("post"))
 
-    def get_queryset(self):
-        username = self.kwargs.get("username")
-        try:
-            user = User.objects.get(username=username, is_active=True)
-        except User.DoesNotExist:
-            raise ResourceNotFound("User not found.")
 
-        from apps.likes.models import Like
-        from django.contrib.contenttypes.models import ContentType
+@extend_schema(tags=["Users"], summary="Totals across your posts")
+class MyStatsView(GenericAPIView):
+    serializer_class = MyStatsSerializer
 
-        ct = ContentType.objects.get_for_model(Post)
-        liked_post_ids = Like.objects.filter(
-            user=user, content_type=ct
-        ).values_list("object_id", flat=True)
-
-        return (
-            Post.objects.filter(id__in=liked_post_ids, is_deleted=False)
-            .select_related("author")
-            .prefetch_related("media")
+    def get(self, request):
+        posts = Post.objects.filter(author=request.user, deleted_at__isnull=True)
+        totals = posts.aggregate(
+            posts=Count("pk"),
+            likes_received=Coalesce(Sum("like_count"), 0),
+            comments_received=Coalesce(Sum("comment_count"), 0),
+            reposts_received=Coalesce(Sum("repost_count"), 0),
         )
-
-
-class UserMediaPostsView(generics.ListAPIView):
-    """Posts with media by a specific user."""
-
-    serializer_class = PostListSerializer
-    pagination_class = StandardPagination
-    permission_classes = [AllowAny]
-
-    def get_queryset(self):
-        username = self.kwargs.get("username")
-        try:
-            user = User.objects.get(username=username, is_active=True)
-        except User.DoesNotExist:
-            raise ResourceNotFound("User not found.")
-
-        return (
-            Post.objects.filter(
-                author=user,
-                is_deleted=False,
-                media__isnull=False,
-            )
-            .distinct()
-            .select_related("author")
-            .prefetch_related("media")
-        )
+        top = posts.filter(like_count__gt=0).order_by("-like_count", "-created_at").first()
+        return Response(self.get_serializer({**totals, "top_post": top and top.pk}).data)

@@ -1,22 +1,18 @@
-"""
-Notification serializers.
-"""
-
 from rest_framework import serializers
 
-from apps.users.serializers import UserMinimalSerializer
+from apps.users.serializers import UserSummarySerializer
+
 from .models import Notification
 
 
 class NotificationSerializer(serializers.ModelSerializer):
-    """Serializer for notification list."""
-
-    sender = UserMinimalSerializer(read_only=True)
+    actor = UserSummarySerializer(read_only=True)
 
     class Meta:
         model = Notification
-        fields = [
-            "id", "sender", "notification_type", "message",
-            "is_read", "object_id", "created_at",
-        ]
+        fields = ["id", "kind", "actor", "post", "comment", "read_at", "created_at"]
         read_only_fields = fields
+
+
+class UnreadCountSerializer(serializers.Serializer):
+    unread = serializers.IntegerField()
