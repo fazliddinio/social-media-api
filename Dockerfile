@@ -1,36 +1,17 @@
-FROM python:3.11-slim
-
-# Set environment variables
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
-
-# Set work directory
+FROM python:3.13-slim AS build
+COPY --from=ghcr.io/astral-sh/uv:0.10 /uv /bin/uv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev
 
-# Install system dependencies (needed for psycopg2, Pillow)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    libpq-dev \
-    libjpeg-dev \
-    zlib1g-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install Python dependencies
-COPY requirements/ requirements/
-RUN pip install --upgrade pip && \
-    pip install --no-cache-dir -r requirements/development.txt
-
-# Copy project
+FROM python:3.13-slim
+ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1
+RUN useradd --create-home app && mkdir -p /data/media && chown app /data/media
+WORKDIR /app
+COPY --from=build /app/.venv .venv
 COPY . .
-
-# Collect static files
-RUN python manage.py collectstatic --noinput 2>/dev/null || true
-
-# Create non-root user for security
-RUN addgroup --system appuser && adduser --system --ingroup appuser appuser
-RUN chown -R appuser:appuser /app
-USER appuser
-
+RUN SECRET_KEY=only-used-while-building python manage.py collectstatic --noinput
+USER app
 EXPOSE 8000
-
-CMD ["gunicorn", "config.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "4", "--timeout", "120"]
+CMD ["gunicorn", "config.wsgi", "--bind=0.0.0.0:8000", "--workers=3", "--access-logfile=-"]

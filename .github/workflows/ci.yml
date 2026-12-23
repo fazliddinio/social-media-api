@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    env:
+      DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - run: uv run pytest --cov --cov-fail-under=95
+      - name: Check the production settings
+        run: uv run python manage.py check --deploy --fail-level WARNING
+        env:
+          SECRET_KEY: only-for-this-check-0123456789-abcdefghijklmnopqrstuvwxyz
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker compose up --build --detach --wait
+      - name: Register, log in and post through the running stack
+        run: |
+          api=http://localhost:8000/api/v1
+          post() { curl --fail-with-body --silent --show-error --json "$2" "${@:3}" "$api/$1"; }
+          post auth/register/ '{"email":"ci@example.com","username":"ci_user","password":"correct-horse-battery"}'
+          token=$(post auth/login/ '{"email":"ci@example.com","password":"correct-horse-battery"}' | jq -r .access)
+          post posts/ '{"content":"Hello from #ci"}' --header "Authorization: Bearer $token" | jq -e '.author.username == "ci_user"'
+          curl --fail --silent "$api/hashtags/trending/" | jq -e '.[0].name == "ci"'
+      - name: The worker sent the verification email
+        run: timeout 30 sh -c 'until docker compose logs worker | grep -q "Confirm your email address"; do sleep 1; done'
+      - if: failure()
+        run: docker compose logs

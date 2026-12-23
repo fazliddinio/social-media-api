@@ -1,0 +1,60 @@
+# A complete local setup: docker compose up --build
+# DEBUG is on and the passwords are throwaway, so do not deploy this file as it is.
+
+x-app: &app
+  build: .
+  image: social-media-api
+  environment:
+    DEBUG: "true"
+    DATABASE_URL: postgres://app:app@db:5432/app
+    REDIS_URL: redis://redis:6379/0
+    MEDIA_ROOT: /data/media
+  volumes:
+    - media:/data/media
+
+services:
+  web:
+    <<: *app
+    command: sh -c "python manage.py migrate && exec gunicorn config.wsgi --bind=0.0.0.0:8000 --workers=3"
+    ports:
+      - "8000:8000"
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://localhost:8000/healthz/')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    <<: *app
+    command: celery -A config worker --beat --schedule=/tmp/beat --concurrency=2 --loglevel=info
+    depends_on:
+      web: { condition: service_healthy }
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "--username=app"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  db:
+  media:
