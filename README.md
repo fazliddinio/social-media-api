@@ -101,14 +101,13 @@ running more queries as it grows.
 ## Tests
 
 ```bash
-uv run pytest --cov
+make setup   # once: installs everything and turns on the check before each push
+make check   # lint and all tests
 ```
 
-This uses SQLite, which skips the concurrency tests. To run everything, point it at Postgres:
-
-```bash
-DATABASE_URL=postgres://user:password@localhost:5432/postgres uv run pytest --cov
-```
+Everything runs on your own machine, with no CI service. If Postgres is installed, `make check` starts
+a throwaway server for the tests and removes it afterwards. Without Postgres it uses SQLite and skips
+the concurrency tests.
 
 ## Known limits
 
