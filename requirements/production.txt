@@ -1,0 +1,14 @@
+-r base.txt
+
+# Production WSGI
+gunicorn>=21.2
+gevent>=23.9
+
+# Monitoring
+sentry-sdk>=1.39
+
+# Logging
+python-json-logger>=2.0
+
+# Security
+django-secure>=1.0
